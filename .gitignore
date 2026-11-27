@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+# 编译产物：make -C gst-plugins/colorfix 和 make -C tests 可以重新生成
+gst-plugins/colorfix/libgstcolorfix.so
+tests/rgacsc_dmabuf
+tests/yuvrange_test

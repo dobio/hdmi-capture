@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>HDMI 采集</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231f6feb'/%3E%3Ccircle cx='16' cy='16' r='7' fill='%23fff'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot" id="dot"></span>
+      <h1>HDMI 采集</h1>
+    </div>
+    <div class="topbar-meta">
+      <span id="host"></span>
+      <span id="temp" class="muted"></span>
+    </div>
+  </header>
+
+  <div id="alerts" class="alerts" hidden></div>
+
+  <main class="grid">
+    <section class="card area-record">
+      <div class="card-head">
+        <h2>录制</h2>
+        <span class="badge" id="recBadge">连接中…</span>
+      </div>
+      <div class="rec-time" id="recTime">--:--</div>
+      <div class="rec-hint" id="recHint"></div>
+      <div class="stats" id="recStats" hidden></div>
+      <div class="actions">
+        <button class="btn primary" id="btnStart" type="button">开始录制</button>
+        <button class="btn danger" id="btnStop" type="button" hidden>停止录制</button>
+        <button class="btn warn" id="btnForce" type="button" hidden>强制停止</button>
+      </div>
+      <details class="settings" id="settings">
+        <summary id="settingsSummary">录制参数</summary>
+        <form class="form" id="settingsForm" autocomplete="off">
+          <label class="field span2">输出目录
+            <select id="fOutDir"></select>
+          </label>
+          <label class="field">文件名前缀
+            <input id="fPrefix" maxlength="64" value="capture" spellcheck="false">
+          </label>
+          <label class="field">容器
+            <select id="fContainer">
+              <option value="mp4">MP4</option>
+              <option value="mkv">MKV</option>
+              <option value="ts">TS</option>
+            </select>
+          </label>
+          <label class="field">视频编码
+            <select id="fVideo">
+              <option value="h264">H.264</option>
+              <option value="hevc">H.265</option>
+            </select>
+          </label>
+          <label class="field">声音
+            <select id="fAudio">
+              <option value="1">录音频</option>
+              <option value="0">只录画面</option>
+            </select>
+          </label>
+          <label class="field">码率（Mbps）
+            <input id="fBitrate" type="number" min="1" max="200" step="1" placeholder="自动">
+          </label>
+          <label class="field">时长（秒）
+            <input id="fDuration" type="number" min="1" step="1" placeholder="一直录">
+          </label>
+          <label class="field">每段（分钟）
+            <input id="fSegment" type="number" min="0.1" step="1" placeholder="不分段">
+          </label>
+        </form>
+        <p class="form-note">码率、关键帧间隔都按输入分辨率自动选：4K60 是 60 Mbps（约 27 GB/小时），1080p60 是 16 Mbps（约 7 GB/小时）。没接信号时会一直等，信号稳定后自动开录。</p>
+      </details>
+    </section>
+
+    <section class="card area-signal" id="signalCard">
+      <div class="card-head">
+        <h2>信号</h2>
+        <span class="badge" id="sigBadge"></span>
+      </div>
+      <dl class="kv" id="sigList"></dl>
+    </section>
+
+    <section class="card area-stream">
+      <div class="card-head">
+        <h2>推流</h2>
+        <span class="badge" id="streamBadge">未开启</span>
+      </div>
+      <label class="field">转发到
+        <input id="streamTo" spellcheck="false" autocapitalize="off" placeholder="srt://:7001">
+      </label>
+      <div class="chips">
+        <button class="chip" type="button" id="chipSrt">srt://:7001（电脑上的 OBS / VLC 来拉）</button>
+      </div>
+      <p class="form-note">也可以填 <code>udp://电脑IP:1234</code> 或 <code>rtmp://服务器/推流码</code>。随时能开能关，不影响录制；录制中断后重开会自动接上。</p>
+      <div class="actions">
+        <button class="btn primary" id="btnStreamOn" type="button">开启推流</button>
+        <button class="btn danger" id="btnStreamOff" type="button" hidden>停止推流</button>
+      </div>
+      <div class="hintbox" id="streamHint" hidden></div>
+    </section>
+
+    <section class="card area-files">
+      <div class="card-head">
+        <h2>录像</h2>
+        <span class="muted" id="filesFree"></span>
+      </div>
+      <div class="files-bar">
+        <select id="fileDir" aria-label="录像目录"></select>
+        <button class="btn small" id="btnRefresh" type="button">刷新</button>
+      </div>
+      <ul class="files" id="fileList"></ul>
+    </section>
+
+    <section class="card area-log">
+      <div class="card-head">
+        <h2>日志</h2>
+        <label class="check"><input type="checkbox" id="logFollow" checked> 自动滚动</label>
+      </div>
+      <div class="log" id="log"></div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" hidden></div>
+  <script src="/app.js"></script>
+</body>
+</html>

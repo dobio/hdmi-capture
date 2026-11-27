@@ -1,0 +1,15 @@
+#!/usr/bin/python3
+"""hdmi-capture 命令行入口。
+
+解释器固定用 /usr/bin/python3：PATH 里默认的 pyenv python 没有 GStreamer 绑定。
+"""
+import os
+import sys
+
+# 解析符号链接：把这个文件链接到 ~/.local/bin 之类的位置也能找到包和插件。
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+from hdmi_capture.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

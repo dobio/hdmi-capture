@@ -1,0 +1,29 @@
+# hdmi-capture 的网页控制，装成用户级服务、开机自启。安装步骤见 README「用网页控制」。
+#
+#   mkdir -p ~/.config/systemd/user
+#   cp hdmi-capture-web.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   sudo loginctl enable-linger rockchip
+#   systemctl --user enable --now hdmi-capture-web.service
+
+[Unit]
+Description=hdmi-capture 网页控制（录制 / 推流 / 录像管理）
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+# 网页上能用的录像目录：--allow-dir 可以写多个，写了之后就只有写上的这些（不会自动带默认目录）。
+# 第一个是新打开页面时的默认输出目录。移动硬盘没挂载时服务照常启动，那个目录在网页上
+# 标成「不可用」，也不能往里录（不会退回到系统盘）。想加口令，在下面这一行末尾加 --token 口令。
+ExecStart=%h/hdmi-capture/hdmi-capture web --allow-dir %h/Videos/hdmi-capture --allow-dir /media/rockchip/hdd2
+Restart=on-failure
+RestartSec=2
+
+# 只给网页服务自己发 SIGTERM，由它按「一次 SIGINT → 等收尾 → 强制」的顺序停掉录制和推流。
+# 默认的 control-group 会同时给录制进程发信号，对录制来说等于连按两次 Ctrl+C（强制退出）。
+KillMode=mixed
+# 要比网页服务自己的停止阶梯（最长约 13 秒）长。
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target
