@@ -1,0 +1,8 @@
+--- a/sys/v4l2/gstv4l2object.c
++++ b/sys/v4l2/gstv4l2object.c
+@@ -3957,3 +3957,3 @@ gst_v4l2_object_set_format_full (GstV4l2Object * v4l2object, GstCaps * caps,
+-  /* If our preference is single plane, then set te number of plane to 1 */
+-  if (!v4l2object->prefered_non_contiguous)
++  /* NV24 stores both video planes in one contiguous V4L2 memory plane. */
++  if (!v4l2object->prefered_non_contiguous || pixelformat == V4L2_PIX_FMT_NV24)
+     n_v4l_planes = 1;

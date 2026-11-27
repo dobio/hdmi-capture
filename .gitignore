@@ -1,6 +1,9 @@
+.idea/
 __pycache__/
 *.pyc
-# 编译产物：make -C gst-plugins/colorfix 和 make -C tests 可以重新生成
+# 编译产物和临时构建目录
 gst-plugins/colorfix/libgstcolorfix.so
+gst-plugins/v4l2/libgstvideo4linux2.so
+gst-plugins/v4l2/.build.*/
 tests/rgacsc_dmabuf
 tests/yuvrange_test

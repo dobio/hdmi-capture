@@ -173,6 +173,11 @@ make -C gst-plugins/colorfix
 
 没编译也能录，但颜色会不对（见「它是怎么工作的」）。
 
+**MacBook 直连输出 NV24（YUV 4:4:4）时**，GStreamer 1.26 的 `v4l2src` 可能在开录时报
+`does support non-contiguous planes`。用 `make -C gst-plugins/v4l2` 编译修复版插件，
+下次录制或抓图时项目会自动加载。编译需要 Meson、Ninja、`libv4l-dev`、`libgudev-1.0-dev`
+和 GStreamer 1.26 的开发包。
+
 ### 1. 看信号
 
 ```bash
@@ -583,6 +588,6 @@ HDMI_CAPTURE_SKIP_HW=1 /usr/bin/python3 -m unittest discover -s tests   # 跳过
 - 视频类 App 启用 HDCP 时是黑屏，游戏画面不受影响。
 - 不支持隔行信号和 10-bit / HDR 输入。
 - 颜色修正只处理 NV12 和 BGR 这两种输入格式；信号源输出 4:2:2（NV16）时原样交给编码器，
-  由它转成 4:2:0（2026-11-26 用 1080p 的相机实测，颜色和画面位置都对）。4:4:4（NV24）没有用
-  真实信号测过。
+  由它转成 4:2:0（2026-11-26 用 1080p 的相机实测，颜色和画面位置都对）。MacBook 直连的
+  4:4:4（NV24、限幅范围）也由编码器转成 4:2:0，2026-11-27 已用 4K60 信号录制验证。
 - RTMP 推流只支持 H.264 + AAC。

@@ -13,11 +13,11 @@ import time
 import gi
 
 gi.require_version("Gst", "1.0")
-from gi.repository import Gst  # noqa: E402
+from gi.repository import GLib, Gst  # noqa: E402
 
 from .hdmi import (AUDIO_DEVICE, COLOR_SPACES, DEVICE, EDID_VERSIONS, HdmiRx,  # noqa: E402
                    NoSignal, fps_text, read_sysfs, set_edid)
-from .pipelines import (DEFAULT_OUT_DIR, SNAPSHOT_SKIP, TAP_PORT, RecordConfig,  # noqa: E402
+from .pipelines import (DEFAULT_OUT_DIR, PLUGIN_DIR, SNAPSHOT_SKIP, TAP_PORT, RecordConfig,  # noqa: E402
                         build_snapshot_pipeline, load_plugins)
 from .recorder import Recorder, emit_status  # noqa: E402
 from .relay import client_hint, parse_target, run_relay  # noqa: E402
@@ -281,9 +281,14 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     Gst.init(None)
     try:
+        if args.fn in (cmd_record, cmd_snapshot) and Gst.version()[:2] == (1, 26):
+            # 第一次创建 v4l2src 前加载，录制期间换输入格式也走同一个插件。
+            plugin = os.path.join(PLUGIN_DIR, "v4l2", "libgstvideo4linux2.so")
+            if os.path.isfile(plugin):
+                Gst.Plugin.load_file(plugin)
         return args.fn(args)
     except KeyboardInterrupt:
         return 130
-    except (NoSignal, OSError, RuntimeError, ValueError) as e:
+    except (GLib.Error, NoSignal, OSError, RuntimeError, ValueError) as e:
         print(f"错误：{e}", file=sys.stderr)
         return 1

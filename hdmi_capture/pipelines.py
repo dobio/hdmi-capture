@@ -131,7 +131,7 @@ COLORFIX_ELEMENTS = ("rgacsc", "yuvrange")
 def load_plugins() -> frozenset[str]:
     """加载自带的 colorfix 插件，返回里面可用的元素名。"""
     registry = Gst.Registry.get()
-    registry.scan_path(PLUGIN_DIR)
+    registry.scan_path(os.path.join(PLUGIN_DIR, "colorfix"))
     return frozenset(name for name in COLORFIX_ELEMENTS
                      if Gst.ElementFactory.find(name) is not None)
 
