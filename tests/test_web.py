@@ -46,13 +46,15 @@ STUB = r'''
 import json, os, signal, sys, time
 
 mode = os.environ.get("STUB_MODE", "normal")
+tap_only = "--tap-only" in sys.argv[1:]
 seen = [0]
 state = ["recording"]
 
 
 def report(current):
     # 和真的录制进程一样：这一段开了之后，录制中和收尾中报的都是它，收尾中标成已结束。
-    segment = {"output": os.environ["STUB_OUTPUT"], "template": False, "closed": current != "recording",
+    segment = {"output": None if tap_only else os.environ["STUB_OUTPUT"],
+               "template": False, "closed": current != "recording",
                "audio": True, "width": 1920, "height": 1080, "fps": 60.0,
                "encoder": "mpph264enc", "elapsed_s": 1.0, "frames_in": 60,
                "frames_out": 59, "bytes": 1000000, "file_bytes": 1000, "audio_dropped": 0}
@@ -103,12 +105,6 @@ def wait_until(condition, timeout=10.0) -> bool:
     return condition()
 
 
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 def human_lines(text: str) -> list[str]:
     """人读的日志行：去掉时间戳和具体数字，两次录制之间才比得了。"""
     out = []
@@ -123,6 +119,7 @@ def human_lines(text: str) -> list[str]:
 class Classify(unittest.TestCase):
     def test_entry_script_and_module_forms(self):
         for argv, kind in ((["/usr/bin/python3", "./hdmi-capture", "record", "--json-status"], "record"),
+                           (["python3", TOOL, "record", "--tap-only"], "capture"),
                            (["python3", "-m", "hdmi_capture", "stream", "--to", "srt://"], "stream"),
                            (["python3.13", TOOL, "record"], "record")):
             self.assertEqual(web.classify(argv), kind, argv)
@@ -441,9 +438,9 @@ class WebCase(unittest.TestCase):
         self.addCleanup(printer.stop)
 
     def close(self):
-        for child in (self.manager.relay, self.manager.record):
-            if child is not None and child.alive:
-                child.proc.kill()
+        self.manager.kill_all_now()
+        for child in (self.manager.relay, self.manager.capture, self.manager.record):
+            if child is not None:
                 child.wait(5)
         self.server.shutdown()
         self.server.server_close()
@@ -802,16 +799,23 @@ class RecordApi(WebCase):
 
 class StreamApi(WebCase):
     def test_start_and_stop(self):
-        payload = self.start_stream({"to": "srt://:7001"}, Host=f"192.168.31.34:{self.port}")
+        with mock.patch.object(self.manager.dirs, "check", return_value="找不到录像目录") as check:
+            payload = self.start_stream({"to": "srt://:7001"}, Host=f"192.168.31.34:{self.port}")
+            check.assert_not_called()
         self.assertEqual(payload["hint"], "srt://192.168.31.34:7001?mode=caller&latency=120")
+        self.assertTrue(wait_until(lambda: self.status()["stream"].get("phase") == "streaming"))
         stream = self.status()["stream"]
         self.assertEqual((stream["running"], stream["kind"], stream["to"]), (True, "srt-listener", "srt://:7001"))
         self.assertEqual(stream["hint"], "srt://127.0.0.1:7001?mode=caller&latency=120", "拉流地址跟着访问用的地址走")
         relay = self.manager.relay
+        capture = self.manager.capture
+        self.assertEqual(self.status()["record"]["phase"], "idle")
+        self.assertIn("--tap-only", capture.argv)
         self.assertEqual(relay.argv, ["stream", "--to", "srt://:7001", "--tap-port", str(REAL_TAP)])
         self.assertEqual(self.call("POST", "/api/stream/start", {"to": "srt://"})[0], 409)
         self.assertEqual(self.call("POST", "/api/stream/stop", {})[0], 202)
         self.assertTrue(relay.wait(10))
+        self.assertTrue(capture.wait(10))
         self.assertEqual((relay.exit_code, self.status()["stream"]), (0, {"running": False}))
         self.assertEqual(self.call("POST", "/api/stream/stop", {})[0], 202)
 
@@ -823,6 +827,66 @@ class StreamApi(WebCase):
                 self.assertIn("推流地址" if body.get("to") else "要填推流地址", payload["error"])
         code, payload, _headers = self.call("POST", "/api/stream/start", {"to": "srt://", "bind": "nope"})
         self.assertEqual((code, payload["error"]), (400, "发出用的网卡地址要是一个 IPv4 地址"))
+        self.assertIsNone(self.manager.relay)
+
+    def test_keeps_stream_format_while_recording(self):
+        self.start_stream({"to": "srt://:7001", "video": "hevc", "audio": False, "bitrate": 12})
+        capture, relay = self.manager.capture, self.manager.relay
+        args = cli.build_parser().parse_args(capture.argv)
+        self.assertEqual((args.tap_only, args.video, args.no_audio, args.bitrate, args.test_source),
+                         (True, "hevc", True, 12, True))
+        for incompatible in ({}, {"video": "hevc"}, {"audio": False}):
+            code, payload, _ = self.call("POST", "/api/record/start", incompatible)
+            self.assertEqual(code, 409)
+            self.assertIn("H.265（仅视频）", payload["error"])
+            self.assertIs(self.manager.capture, capture)
+            self.assertTrue(capture.alive)
+
+        code, _, _ = self.call("POST", "/api/record/start", {"video": "hevc", "audio": False})
+        self.assertEqual(code, 200)
+        self.assertFalse(capture.alive)
+        self.assertIsNone(self.manager.capture)
+        record = self.manager.record
+        self.assertIs(self.manager.relay, relay)
+        self.assertEqual(self.call("POST", "/api/stream/stop", {})[0], 202)
+        self.assertTrue(relay.wait(10))
+        self.assertTrue(record.alive)
+
+    def test_record_start_failure_and_early_exit_restore_stream(self):
+        self.start_stream({"to": "srt://:7001"})
+        capture, relay = self.manager.capture, self.manager.relay
+        spawn = self.manager._spawn
+
+        def fail_record(kind, argv):
+            if kind == "record":
+                raise web.ApiError(500, "启动不了录制进程")
+            return spawn(kind, argv)
+
+        with mock.patch.object(self.manager, "_spawn", side_effect=fail_record):
+            self.assertEqual(self.call("POST", "/api/record/start", {})[0], 500)
+        self.assertFalse(capture.alive)
+        self.assertTrue(self.manager.capture.alive)
+        self.assertIs(self.manager.relay, relay)
+        self.start()
+        record = self.manager.record
+        record.proc.kill()
+        self.assertTrue(wait_until(lambda: self.manager.capture is not None
+                                   and self.status()["stream"].get("phase") == "streaming"))
+        self.assertIs(self.manager.relay, relay)
+        self.assertEqual(self.status()["last"]["exit_code"], -signal.SIGKILL)
+
+    def test_relay_exit_releases_standalone_capture(self):
+        self.start_stream({"to": "srt://:7001"})
+        capture, relay = self.manager.capture, self.manager.relay
+        relay.proc.kill()
+        self.assertTrue(capture.wait(10))
+        self.assertEqual(self.status()["stream"], {"running": False})
+
+    def test_rtmp_rejects_hevc(self):
+        target = {"to": "rtmp://localhost/live/test"}
+        self.assertEqual(self.call("POST", "/api/stream/start", {**target, "video": "hevc"})[0], 409)
+        self.assertEqual(self.call("POST", "/api/record/start", {"video": "hevc"})[0], 200)
+        self.assertEqual(self.call("POST", "/api/stream/start", target)[0], 409)
         self.assertIsNone(self.manager.relay)
 
     def test_bind_is_passed_through(self):
@@ -936,12 +1000,15 @@ class Strangers(WebCase):
 
     def test_manual_recording_blocks_start_and_is_left_alone(self):
         proc = self.stranger()
-        with self.seen_as(proc):
+        argv = [sys.executable, TOOL, "record", "--tap-port", str(REAL_TAP), "--no-audio"]
+        with self.seen_as(proc), mock.patch.object(web, "read_cmdline", return_value=argv):
             code, payload, _headers = self.call("POST", "/api/record/start", {})
             self.assertEqual(code, 409)
             self.assertIn("终端里", payload["error"])
             self.assertTrue(any("终端里" in text for text in self.status()["alerts"]))
             self.start_stream({"to": "srt://"})
+            self.assertIsNone(self.manager.capture)
+            self.assertFalse(self.manager.relay_profile["audio"])
             self.assertEqual(self.call("POST", "/api/stream/start", {"to": "srt://"})[0], 409)
             self.manager.stop_stream()
             self.assertTrue(wait_until(lambda: self.manager.relay is None, 5))
@@ -1072,7 +1139,7 @@ class Shutdown(unittest.TestCase):
 @unittest.skipIf(os.environ.get("HDMI_CAPTURE_SKIP_HW") or Gst.ElementFactory.find("mpph264enc") is None,
                  "需要 MPP 硬件编码器")
 class RealEntry(unittest.TestCase):
-    """经管家起真实的 hdmi-capture record --test-source：--json-status 真的把状态送出来了。"""
+    """真实子进程用测试图案采集，走硬件编码和本机 SRT。"""
 
     def setUp(self):
         running = web.find_capture_processes()
@@ -1082,10 +1149,54 @@ class RealEntry(unittest.TestCase):
     def test_record_and_stream_through_the_manager(self):
         with tempfile.TemporaryDirectory(prefix="hdmi-web-real-") as tmp:
             manager = web.Manager([tmp], tap_port=REAL_TAP, test_source=True)
-            child = manager.start_record({"out_dir": tmp, "prefix": "webtest"})
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            client = None
             try:
-                self.assertTrue(wait_until(lambda: ((child.status or {}).get("segment") or {}).get("frames_out", 0) >= 30, 20),
-                                manager.logs_since(0))       # 等到真的编出半秒的画面
+                info = manager.start_stream({"to": f"srt://:{port}", "bind": "127.0.0.1"}, host="127.0.0.1")
+                relay, capture = manager.relay, manager.capture
+                ready = lambda: manager.status()["stream"].get("phase") == "streaming"
+                self.assertTrue(wait_until(ready, 15), manager.logs_since(0))
+                self.assertEqual(os.listdir(tmp), [])
+                self.assertIsNone(capture.status["segment"]["output"])
+                self.assertIsNone(capture.status["free_gb"])
+                self.assertEqual(manager.status()["record"]["phase"], "idle")
+
+                client = Gst.parse_launch(
+                    f"srtsrc uri=\"{info['hint']}\" auto-reconnect=false ! tsdemux name=demux "
+                    "demux. ! queue ! h264parse ! mppvideodec ! fakesink name=video sync=false async=false "
+                    "demux. ! queue ! aacparse ! fakesink name=audio sync=false async=false"
+                )
+                received = {"video": 0, "audio": 0}
+
+                def count(pad, _info, track):
+                    received[track] += 1
+                    return Gst.PadProbeReturn.OK
+
+                def check_media():
+                    initial = received.copy()
+
+                    def advanced():
+                        error = client.get_bus().pop_filtered(Gst.MessageType.ERROR)
+                        if error is not None:
+                            self.fail(str(error.parse_error()))
+                        return all(received[key] - initial[key] >= 20 for key in received)
+
+                    self.assertTrue(wait_until(advanced, 15), (initial, received, manager.logs_since(0)))
+                    self.assertIs(manager.relay, relay)
+
+                for track in received:
+                    sink = client.get_by_name(track)
+                    sink.get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER, count, track)
+                client.set_state(Gst.State.PLAYING)
+                check_media()
+
+                child = manager.start_record({"out_dir": tmp, "prefix": "webtest"})
+                self.assertFalse(capture.alive)
+                self.assertIsNone(manager.capture)
+                self.assertTrue(wait_until(ready, 15), manager.logs_since(0))
+                check_media()
                 segment = child.status["segment"]
                 self.assertEqual((segment["width"], segment["height"], segment["fps"]), (1920, 1080, 60.0))
                 self.assertEqual((segment["closed"], segment["template"]), (False, False))
@@ -1095,29 +1206,23 @@ class RealEntry(unittest.TestCase):
                 manager.stop_record()
                 self.assertTrue(child.wait(20), manager.logs_since(0))
                 self.assertEqual((child.exit_code, child.forced), (0, False))
+                self.assertTrue(wait_until(lambda: manager.capture is not None and ready(), 15),
+                                manager.logs_since(0))
                 self.assertEqual((manager.last["exit_code"], manager.last["output"]), (0, segment["output"]))
                 self.assertGreater(os.path.getsize(segment["output"]), 100_000)
                 self.assertTrue(any("已保存" in entry[2] for entry in manager.logs_since(0)))
-            finally:
-                if child.alive:
-                    child.proc.kill()
-                    child.wait(5)
-            port = free_port()
-            info = manager.start_stream({"to": f"udp://127.0.0.1:{port}"}, host="127.0.0.1")
-            relay = manager.relay
-            try:
-                self.assertEqual(info["hint"], f"udp://@:{port}")
-                self.assertTrue(wait_until(lambda: relay.alive, 5))
-                time.sleep(1.0)
-                self.assertTrue(relay.alive, manager.logs_since(0))
-                self.assertTrue(any("转发 →" in entry[2] for entry in manager.logs_since(0)))
+                check_media()
+                self.assertEqual(os.listdir(tmp), [os.path.basename(segment["output"])])
+                self.assertEqual(manager.status("127.0.0.1")["stream"]["hint"], info["hint"])
+
+                capture = manager.capture
                 manager.stop_stream()
-                self.assertTrue(relay.wait(20))
-                self.assertEqual((relay.exit_code, manager.relay), (0, None))
+                self.assertTrue(relay.wait(10) and capture.wait(10))
+                self.assertEqual(manager.status()["stream"], {"running": False})
             finally:
-                if relay.alive:
-                    relay.proc.kill()
-                    relay.wait(5)
+                if client is not None:
+                    client.set_state(Gst.State.NULL)
+                manager.shutdown(threading.Event())
 
     def test_the_flag_is_off_by_default(self):
         base = [TOOL, "record", "--test-source", "--tap-port", str(REAL_TAP), "--out-dir"]

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from dataclasses import dataclass
 
 import gi
@@ -39,7 +40,7 @@ TEST_SIGNAL = SignalInfo(
 
 @dataclass
 class RecordConfig:
-    out_dir: str = DEFAULT_OUT_DIR
+    out_dir: str | None = DEFAULT_OUT_DIR  # None：只输出回环流
     name_prefix: str = "capture"
     container: str = "mp4"          # mp4 | mkv | ts
     segment_min: float = 0          # >0：每 N 分钟换一个文件
@@ -79,7 +80,7 @@ class Preset:
 @dataclass(frozen=True)
 class Built:
     pipeline: Gst.Pipeline
-    output: str            # 文件路径，或分段时的文件名模板
+    output: str | None     # 文件路径或分段模板，只输出回环流时为 None
     preset: Preset
     csc: bool              # 是否经过了 rgacsc（RGB → NV12）
     audio: bool
@@ -125,7 +126,7 @@ def caps_text(info: SignalInfo) -> str:
             f"height={t.height},framerate={fps.numerator}/{fps.denominator}")
 
 
-COLORFIX_ELEMENTS = ("rgacsc", "yuvrange")
+COLORFIX_ELEMENTS = ("rgacsc", "yuvrange", "nv24align")
 
 
 def load_plugins() -> frozenset[str]:
@@ -158,6 +159,30 @@ def _launch(desc: str) -> Gst.Pipeline:
     return pipeline
 
 
+def _wait_for_tap_tracks(mux: Gst.Element) -> None:
+    """等两路的首个缓冲都到达。先播只有音频的 PMT 会让接收端拆掉原来的轨道。"""
+    pads = mux.sinkpads
+    waiting = {pad.get_name() for pad in pads}
+    probes = {}
+    lock = threading.Lock()
+
+    def first_buffer(pad, _info):
+        name = pad.get_name()
+        with lock:
+            waiting.discard(name)
+            if waiting:
+                return Gst.PadProbeReturn.OK
+        parent = pad.get_parent_element()
+        for other, probe in probes.items():
+            if other != name:
+                parent.get_static_pad(other).remove_probe(probe)
+        return Gst.PadProbeReturn.REMOVE
+
+    flags = Gst.PadProbeType.BLOCK | Gst.PadProbeType.BUFFER | Gst.PadProbeType.BUFFER_LIST
+    for pad in pads:
+        probes[pad.get_name()] = pad.add_probe(flags, first_buffer)
+
+
 def build_record_pipeline(cfg: RecordConfig, info: SignalInfo, stem: str,
                           plugins, audio: bool | None = None) -> Built:
     """搭录制管线。plugins 是可用的插件元素名（load_plugins() 的返回值）；
@@ -168,6 +193,10 @@ def build_record_pipeline(cfg: RecordConfig, info: SignalInfo, stem: str,
     """
     if audio is None:
         audio = cfg.audio and info.audio_present
+    save = cfg.out_dir is not None
+    if not save and not cfg.tap:
+        raise ValueError("采集需要启用文件输出或本机回环流")
+    two_outputs = save and cfg.tap
     preset = choose_preset(info, cfg.video, cfg.bitrate_mbps, cfg.level, cfg.gop_seconds)
     fmt = info.gst_format
     if fmt is None:
@@ -177,6 +206,9 @@ def build_record_pipeline(cfg: RecordConfig, info: SignalInfo, stem: str,
     use_csc = fmt == "BGR" and fixes_on and "rgacsc" in plugins
     use_range = (not cfg.test_source and fixes_on and needs_range_fix(info)
                  and "yuvrange" in plugins)
+    width, height = info.timing.width, info.timing.height
+    stride = info.bytesperline or width
+    align_nv24 = fmt == "NV24" and (height % 16 != 0 or stride != ((width + 15) // 16) * 16)
 
     if cfg.test_source:
         head = "videotestsrc name=src is-live=true pattern=smpte"
@@ -190,6 +222,13 @@ def build_record_pipeline(cfg: RecordConfig, info: SignalInfo, stem: str,
     if use_range:
         # 驱动已经告诉我们信号是全范围的，直接告诉元素，不看 caps 里的标签。
         head += " ! yuvrange name=range input-range=full"
+    if align_nv24:
+        # MPP 可以编码 NV24。需要重新对齐时，应跳过编码器里不支持 NV24 的 RGA 拷贝。
+        if "nv24align" in plugins:
+            head += " ! nv24align name=align"
+        else:
+            head += (" ! videoconvert name=align n-threads=4 chroma-resampler=nearest"
+                     " ! video/x-raw,format=NV12")
 
     enc = (f"name=enc rc-mode=cbr bps={preset.bps} gop={preset.gop} "
            f"header-mode=each-idr max-pending=4")
@@ -202,38 +241,41 @@ def build_record_pipeline(cfg: RecordConfig, info: SignalInfo, stem: str,
     fix_colorimetry = fmt == "BGR" and not use_csc
     if fix_colorimetry:
         head += " ! capssetter name=colorfix"
-    head += " ! tee name=v" if cfg.tap else f" ! queue ! {preset.parse}"
-
-    muxer = MUXER[cfg.container]
-    if cfg.segment_min > 0:
-        props = "muxer-properties=\"properties,fragment-duration=1000\" " if cfg.container == "mp4" else ""
-        sink = (f"splitmuxsink name=mux async-finalize=true muxer-factory={muxer} {props}"
-                "sink-factory=filesink sink-properties=\"properties,sync=false\" "
-                f"max-size-time={int(cfg.segment_min * 60 * Gst.SECOND)}")
-        vpad, apad = "mux.video", "mux.audio_0"
-        output = os.path.join(cfg.out_dir, stem + "_%03d." + EXT[cfg.container])
-    else:
-        extra = "fragment-duration=1000" if cfg.container == "mp4" else ""
-        # 分片 MP4：被 kill -9 或断电后文件仍可播放。
-        sink = f"{muxer} name=mux {extra} ! filesink name=file sync=false"
-        vpad, apad = "mux.", "mux."
-        output = os.path.join(cfg.out_dir, stem + "." + EXT[cfg.container])
+    if two_outputs:
+        head += " ! tee name=v"
 
     parts = [head]
+    output = None
+    if save:
+        muxer = MUXER[cfg.container]
+        if cfg.segment_min > 0:
+            props = "muxer-properties=\"properties,fragment-duration=1000\" " if cfg.container == "mp4" else ""
+            sink = (f"splitmuxsink name=mux async-finalize=true muxer-factory={muxer} {props}"
+                    "sink-factory=filesink sink-properties=\"properties,sync=false\" "
+                    f"max-size-time={int(cfg.segment_min * 60 * Gst.SECOND)}")
+            vpad, apad = "mux.video", "mux.audio_0"
+            output = os.path.join(cfg.out_dir, stem + "_%03d." + EXT[cfg.container])
+        else:
+            extra = "fragment-duration=1000" if cfg.container == "mp4" else ""
+            # 分片 MP4：被 kill -9 或断电后文件仍可播放。
+            sink = f"{muxer} name=mux {extra} ! filesink name=file sync=false"
+            vpad, apad = "mux.", "mux."
+            output = os.path.join(cfg.out_dir, stem + "." + EXT[cfg.container])
+        if two_outputs:
+            # 硬盘偶尔停一下时，由录像分支的队列吸收，免得堵住回环流。
+            parts.append("v. ! queue name=vfileq max-size-buffers=120 max-size-bytes=0 "
+                         f"max-size-time=5000000000 ! {preset.parse} ! {vpad}")
+        else:
+            parts.append(f"! queue ! {preset.parse} ! {vpad}")
     if cfg.tap:
-        # 录像分支的队列要装得下约 2 秒的帧：硬盘偶尔停一下（fdatasync 时实测 0.25 秒，
-        # 见 recorder.py 的 SYNC_BYTES）只能由它吸收，不能堵回编码器，否则抽头那一路的
-        # 推流跟着卡，再久一点就报「卡帧」。
-        parts.append("v. ! queue name=vfileq max-size-buffers=120 max-size-bytes=0 "
-                     f"max-size-time=5000000000 ! {preset.parse} ! {vpad}")
         # 抽头分支用漏桶队列：推流卡住也不能拖累录制。
-        parts.append("v. ! queue name=vtsq leaky=downstream max-size-buffers=200 max-size-bytes=0 "
-                     "max-size-time=0 ! " + preset.parse + " config-interval=-1 ! "
+        branch = "v. " if two_outputs else ""
+        parts.append(branch + "! queue name=vtsq leaky=downstream max-size-buffers=200 max-size-bytes=0 "
+                     f"max-size-time=0 ! {preset.parse} config-interval=-1 ! "
                      "mpegtsmux name=tsmux alignment=7 ! udpsink name=tap host=127.0.0.1 "
                      "sync=false async=false")
-    else:
-        parts.append(f"! {vpad}")
-    parts.append(sink)
+    if save:
+        parts.append(sink)
 
     if audio:
         alsa = not cfg.test_source or cfg.test_audio_device is not None
@@ -241,12 +283,14 @@ def build_record_pipeline(cfg: RecordConfig, info: SignalInfo, stem: str,
                if alsa else "audiotestsrc name=asrc is-live=true")
         tail = (f"{src} ! queue name=aq ! capsfilter name=acaps ! audioconvert ! capsfilter name=acaps2 ! "
                 f"voaacenc name=aenc bitrate={cfg.audio_bitrate} ! aacparse")
-        if cfg.tap:
+        if two_outputs:
             tail += (" ! tee name=a  a. ! queue name=afileq max-size-buffers=60 max-size-bytes=0 "
-                     f"max-size-time=5000000000 ! {apad}  a. ! queue name=atsq leaky=downstream "
-                     "max-size-buffers=400 max-size-bytes=0 max-size-time=0 ! tsmux.")
-        else:
+                     f"max-size-time=5000000000 ! {apad}  a.")
+        elif save:
             tail += f" ! queue ! {apad}"
+        if cfg.tap:
+            tail += (" ! queue name=atsq leaky=downstream "
+                     "max-size-buffers=400 max-size-bytes=0 max-size-time=0 ! tsmux.")
         parts.append(tail)
 
     pipeline = _launch(" ".join(parts))
@@ -266,10 +310,11 @@ def build_record_pipeline(cfg: RecordConfig, info: SignalInfo, stem: str,
             "caps", Gst.Caps.from_string(f"{tag},colorimetry=bt601"))
     if cfg.tap:
         pipeline.get_by_name("tap").set_property("port", cfg.tap_port)
-    if cfg.segment_min > 0:
-        pipeline.get_by_name("mux").set_property("location", output)
-    else:
-        pipeline.get_by_name("file").set_property("location", output)
+        if audio:
+            _wait_for_tap_tracks(pipeline.get_by_name("tsmux"))
+    if save:
+        sink_name = "mux" if cfg.segment_min > 0 else "file"
+        pipeline.get_by_name(sink_name).set_property("location", output)
     if audio:
         if not cfg.test_source:
             pipeline.get_by_name("asrc").set_property("device", cfg.audio_device)

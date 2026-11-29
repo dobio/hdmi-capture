@@ -91,13 +91,13 @@
         <h2>推流</h2>
         <span class="badge" id="streamBadge">未开启</span>
       </div>
-      <label class="field">转发到
-        <input id="streamTo" spellcheck="false" autocapitalize="off" placeholder="srt://:7001">
+      <label class="field">推流地址
+        <input id="streamTo" spellcheck="false" autocapitalize="off" value="srt://:7001">
       </label>
       <div class="chips">
         <button class="chip" type="button" id="chipSrt">srt://:7001（电脑上的 OBS / VLC 来拉）</button>
       </div>
-      <p class="form-note">也可以填 <code>udp://电脑IP:1234</code> 或 <code>rtmp://服务器/推流码</code>。随时能开能关，不影响录制；录制中断后重开会自动接上。</p>
+      <p class="form-note">可以单独推流，编码、音频和码率取自录制参数。直播中开始或停止录制，画面会短暂停顿后恢复。也可用 <code>udp://电脑IP:1234</code> 或 <code>rtmp://服务器/推流码</code>。</p>
       <div class="actions">
         <button class="btn primary" id="btnStreamOn" type="button">开启推流</button>
         <button class="btn danger" id="btnStreamOff" type="button" hidden>停止推流</button>

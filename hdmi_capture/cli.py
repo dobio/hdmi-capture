@@ -141,7 +141,7 @@ def cmd_snapshot(args) -> int:
 
 def cmd_record(args) -> int:
     cfg = RecordConfig(
-        out_dir=args.out_dir,
+        out_dir=None if args.tap_only else args.out_dir,
         name_prefix=args.prefix,
         container=args.container,
         segment_min=args.segment_min,
@@ -243,7 +243,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="信号源的 RGB 范围（默认向驱动查询）")
     p.add_argument("--io-mode", default="dmabuf", choices=("dmabuf", "mmap", "auto"),
                    help="v4l2 缓冲的传递方式（默认 dmabuf 零拷贝；出问题试 mmap）")
-    p.add_argument("--no-tap", action="store_true", help="不提供本机回环流（推流要用它）")
+    tap_mode = p.add_mutually_exclusive_group()
+    tap_mode.add_argument("--no-tap", action="store_true", help="不提供本机回环流（推流要用它）")
+    tap_mode.add_argument("--tap-only", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--tap-port", type=int, default=TAP_PORT, help=f"回环端口（默认 {TAP_PORT}）")
     p.add_argument("--min-free-gb", type=float, default=2.0, help="磁盘剩余低于多少 GB 就停（默认 2）")
     p.add_argument("--stats-interval", type=float, default=10.0, help=argparse.SUPPRESS)

@@ -8,7 +8,7 @@
   const POLL_MS = 1000;
   const FILES_MS = 15000;
   const LOG_MAX = 500;
-  const TAGS = { record: "录制", stream: "推流", web: "网页" };
+  const TAGS = { record: "录制", capture: "采集", stream: "推流", web: "网页" };
 
   // ---------------------------------------------------------------- 口令
 
@@ -379,12 +379,18 @@
   }
 
   function renderStream(s) {
-    const on = s.stream.running;
-    setBadge($("streamBadge"), on ? "rec" : "idle", on ? "推流中" : "未开启");
+    const { running: on, phase } = s.stream;
+    const pending = {
+      starting: "正在启动",
+      waiting: "等待 HDMI 信号",
+      switching: "正在切换采集",
+      stopping: "正在停止",
+    }[phase];
+    setBadge($("streamBadge"), on ? (pending ? "warn" : "rec") : "idle", on ? (pending || "推流中") : "未开启");
     $("btnStreamOn").hidden = on;
     $("btnStreamOff").hidden = !on;
     $("btnStreamOn").disabled = state.offline;
-    $("btnStreamOff").disabled = state.offline;
+    $("btnStreamOff").disabled = state.offline || phase === "stopping";
     $("streamTo").disabled = on;
     const box = $("streamHint");
     box.hidden = !on;
@@ -519,19 +525,16 @@
     }
   }
 
-  async function startStream(s) {
+  async function startStream() {
     const to = $("streamTo").value.trim();
     if (!to) { toast("先填推流地址，例如 srt://:7001", "err"); return; }
+    const { video, audio, bitrate } = readForm();
     try {
-      const result = await api("/api/stream/start", { to });
+      await api("/api/stream/start", { to, video, audio, bitrate });
       toast("推流已开启");
-      const args = s && s.record && s.record.args;
-      if (/^rtmp:/i.test(to) && args && args.video === "hevc") toast("RTMP 只支持 H.264：现在录的是 H.265，电脑上放不出来", "err");
-      return result;
     } catch (e) {
       toast(e.message, "err");
     }
-    return undefined;
   }
 
   async function stopStream() {
@@ -551,7 +554,7 @@
     $("btnStart").addEventListener("click", startRecording);
     $("btnStop").addEventListener("click", () => stopRecording(false));
     $("btnForce").addEventListener("click", () => stopRecording(true));
-    $("btnStreamOn").addEventListener("click", () => startStream(state.status || {}));
+    $("btnStreamOn").addEventListener("click", startStream);
     $("btnStreamOff").addEventListener("click", stopStream);
     $("btnRefresh").addEventListener("click", refreshFiles);
     $("fileDir").addEventListener("change", refreshFiles);

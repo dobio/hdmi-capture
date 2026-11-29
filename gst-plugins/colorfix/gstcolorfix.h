@@ -1,4 +1,4 @@
-/* colorfix 插件里两个元素共用的东西。 */
+/* colorfix 插件元素共用的东西。 */
 #ifndef GST_COLORFIX_H
 #define GST_COLORFIX_H
 
@@ -45,10 +45,7 @@ rga_buffer_handle_t colorfix_import_fd (ColorfixImportCache * cache, gint fd,
 GST_DEBUG_CATEGORY_EXTERN (colorfix_debug);
 #define GST_CAT_DEFAULT colorfix_debug
 
-/* 从系统 dma-heap 分配 dma-buf 的分配器。
- *
- * 两个元素的输出都要零拷贝交给 MPP 编码器，而编码器只认 dma-buf 内存，
- * 所以输出缓冲一律从这里分配。 */
+/* 从系统 dma-heap 分配能直接交给 MPP 编码器的 dma-buf。 */
 #define COLORFIX_TYPE_HEAP_ALLOCATOR (colorfix_heap_allocator_get_type ())
 GType colorfix_heap_allocator_get_type (void);
 

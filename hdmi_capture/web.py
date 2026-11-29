@@ -1,8 +1,7 @@
 """网页控制：起停录制和推流、看状态、管理录像文件。
 
-网页服务只是「管家」：录制和推流仍然是 ``hdmi-capture record`` / ``stream`` 两个独立的
-进程，管家负责起它们、读它们的输出、在需要时给它们发信号。为什么不把 Recorder 嵌进
-这个进程，见 README「网页控制」。
+网页服务只管理子进程：``hdmi-capture record`` 负责采集，可选保存录像，
+``hdmi-capture stream`` 负责把采集进程的回环流发出去。
 
 给子进程发信号只有 ``Child`` 这一个地方，而且要记住录制进程的规矩：
 
@@ -50,8 +49,7 @@ WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "webstatic")
 # 进程号被别的进程复用时也认得出来。
 MANAGER_ENV = "HDMI_CAPTURE_WEB_MANAGER"
 MANAGER_START_ENV = "HDMI_CAPTURE_WEB_MANAGER_START"
-KINDS = ("record", "stream")
-KIND_LABEL = {"record": "录制", "stream": "推流", "web": "网页"}
+KIND_LABEL = {"record": "录制", "capture": "采集", "stream": "推流", "web": "网页"}
 # 录制进程报的状态 → 网页上的阶段。done 是它退出前的最后一报，按收尾中显示，免得闪一下「正在启动」。
 PHASES = {"waiting": "waiting", "recording": "recording", "finalizing": "finalizing", "done": "finalizing"}
 
@@ -330,23 +328,28 @@ def _is_entry(path: str) -> bool:
         return False
 
 
-def classify(argv: list[str]) -> str | None:
-    """这个命令行是不是 hdmi-capture 的 record 或 stream？是就返回命令名。
+def _command_args(argv: list[str]) -> list[str]:
+    """提取 hdmi-capture 自己的参数。
 
     入口脚本经 shebang 执行时 argv 是 [python, 入口脚本, 子命令, …]；
     ``python -m hdmi_capture`` 启动时是 [python, -m, hdmi_capture, 子命令, …]。
     编辑器、tail、grep 之类带着这个路径的进程，argv[0] 不是 python，不会被误认。
     """
     if not argv or not os.path.basename(argv[0]).startswith("python"):
-        return None
+        return []
     rest = argv[1:]
     if len(rest) >= 2 and rest[0] == "-m" and rest[1] == "hdmi_capture":
-        rest = rest[2:]
-    elif rest and _is_entry(rest[0]):
-        rest = rest[1:]
-    else:
-        return None
-    return rest[0] if rest and rest[0] in KINDS else None
+        return rest[2:]
+    if rest and _is_entry(rest[0]):
+        return rest[1:]
+    return []
+
+
+def classify(argv: list[str]) -> str | None:
+    args = _command_args(argv)
+    if args and args[0] == "record":
+        return "capture" if "--tap-only" in args[1:] else "record"
+    return "stream" if args and args[0] == "stream" else None
 
 
 def _signal(pid: int, start: int | None, sig: int) -> bool:
@@ -367,7 +370,7 @@ def _alive(pid: int, start: int | None) -> bool:
 
 
 def find_capture_processes() -> list[dict]:
-    """系统里所有 hdmi-capture record / stream 进程：管家自己起的、终端里手动起的、
+    """系统里的录制、采集和推流进程：管家自己起的、终端里手动起的、
     上一个管家留下的。manager 是起它的管家的 (进程号, 启动时刻)，不是管家起的是 None。"""
     out = []
     for name in os.listdir("/proc"):
@@ -415,6 +418,17 @@ def _number(body: dict, key: str, low: float, high: float, label: str) -> float 
     return number
 
 
+def _encoding_options(body: dict) -> dict:
+    video = body.get("video", "h264")
+    if video not in ("h264", "hevc"):
+        raise ApiError(400, "视频编码只能是 h264 或 hevc")
+    audio = body.get("audio", True)
+    if isinstance(audio, str):
+        audio = audio.strip().lower() in ("1", "true", "on", "yes")
+    return {"video": video, "audio": bool(audio),
+            "bitrate": _number(body, "bitrate", 1, 200, "码率（Mbps）")}
+
+
 def validate_record(body: dict, allow_dirs: list[str]) -> dict:
     """网页提交的录制参数。每一项都验，不把网页上的字符串原样交给命令行。"""
     if not isinstance(body, dict):
@@ -427,41 +441,38 @@ def validate_record(body: dict, allow_dirs: list[str]) -> dict:
             or not re.fullmatch(r"[\w\-]+", prefix)):
         raise ApiError(400, f"文件名前缀只能是文字、数字、下划线和短横线（最多 {PREFIX_LIMIT} 个）")
     container = body.get("container", "mp4")
-    video = body.get("video", "h264")
     if container not in EXT:
         raise ApiError(400, "容器只能是 mp4、mkv、ts")
-    if video not in ("h264", "hevc"):
-        raise ApiError(400, "视频编码只能是 h264 或 hevc")
-    audio = body.get("audio", True)
-    if isinstance(audio, str):
-        audio = audio.strip().lower() in ("1", "true", "on", "yes")
     return {
         "out_dir": out_dir,
         "prefix": prefix,
         "container": container,
-        "video": video,
-        "audio": bool(audio),
-        "bitrate": _number(body, "bitrate", 1, 200, "码率（Mbps）"),
+        **_encoding_options(body),
         "duration": _number(body, "duration", 1, 7 * 86400, "时长（秒）"),
         "segment_min": _number(body, "segment_min", 0.1, 24 * 60, "分段（分钟）"),
     }
 
 
-def record_argv(args: dict, tap_port: int, test_source: bool = False) -> list[str]:
-    """录制进程的参数（不含入口脚本）。和 cli.py 里 record 的参数一一对应。"""
-    argv = ["record", "--out-dir", args["out_dir"], "--prefix", args["prefix"],
-            "--container", args["container"], "--video", args["video"],
+def _capture_argv(args: dict, tap_port: int, test_source: bool) -> list[str]:
+    argv = ["--video", args["video"],
             "--tap-port", str(tap_port), "--json-status"]
     if not args["audio"]:
         argv.append("--no-audio")
     if args["bitrate"] is not None:
         argv += ["--bitrate", f"{args['bitrate']:g}"]
+    if test_source:
+        argv.append("--test-source")
+    return argv
+
+
+def record_argv(args: dict, tap_port: int, test_source: bool = False) -> list[str]:
+    """录制进程的参数（不含入口脚本）。和 cli.py 里 record 的参数一一对应。"""
+    argv = ["record", "--out-dir", args["out_dir"], "--prefix", args["prefix"],
+            "--container", args["container"], *_capture_argv(args, tap_port, test_source)]
     if args["duration"] is not None:
         argv += ["--duration", f"{args['duration']:g}"]
     if args["segment_min"] is not None:
         argv += ["--segment-min", f"{args['segment_min']:g}"]
-    if test_source:
-        argv.append("--test-source")
     return argv
 
 
@@ -701,6 +712,9 @@ class Manager:
     def __init__(self, allow_dirs, token=None, tap_port=TAP_PORT, test_source=False,
                  prefix=None, owner=None):
         self.lock = threading.RLock()
+        self._controls = threading.Lock()  # 串行处理起停请求，交接时仍可读取状态
+        self._closing = False
+        self._starting_record = False
         self.allow_dirs = list(allow_dirs)
         self.dirs = DirProbe(self.allow_dirs)   # 各目录能不能用、剩多少（后台问，状态接口不等）
         self.token = token or None
@@ -710,9 +724,12 @@ class Manager:
         self.owner = tuple(owner) if owner is not None else process_identity()
         self.record: Child | None = None
         self.record_args = None         # 这次录制的参数，回显给网页
+        self.capture: Child | None = None
         self.relay: Child | None = None
         self.relay_target = None
         self.relay_to = ""
+        self.relay_profile = None       # None 表示推流未开启或已请求停止
+        self.relay_external = False     # 正在接终端或另一网页服务的录像回环流
         self.last = None                # 上一次录制的结果
         self.adopting = False           # 正在收尾上一个管家留下的录制
         self._logs = deque(maxlen=LOG_LINES)
@@ -749,7 +766,15 @@ class Manager:
     def _child_lost(self, child: Child) -> None:
         # 读它的输出读不下去了：没法再知道它在干什么，也不能留着管道，停掉它。
         self.log("web", f"读不了{KIND_LABEL[child.kind]}进程的输出了，正在停掉它")
-        threading.Thread(target=child.stop_hard, args=(RELAY_KILL,), daemon=True).start()
+        with self.lock:
+            if child is self.capture and not self._starting_record and self._stop_stream_children():
+                return
+        self._stop_in_background(child)
+
+    @staticmethod
+    def _stop_in_background(child: Child | None) -> None:
+        if child is not None and child.alive:
+            threading.Thread(target=child.stop_hard, args=(RELAY_KILL,), daemon=True).start()
 
     def _child_exit(self, child: Child) -> None:
         code = child.exit_code
@@ -762,9 +787,18 @@ class Manager:
                 out_dir = (self.record_args or {}).get("out_dir")
                 self.record = None
                 self.record_args = None
+                self._restore_capture()
+            elif child is self.capture:
+                self.capture = None
+                if not self._starting_record and self.record is None:
+                    if child.stop_sent:
+                        self._restore_capture()
+                    else:
+                        self._stop_stream_children()
             elif child is self.relay:
                 self.relay = None
                 self.relay_target = None
+                self._stop_stream_children()
             else:
                 return
         self.log("web", f"{KIND_LABEL[child.kind]}进程已结束（{code}）"
@@ -801,9 +835,9 @@ class Manager:
                 self._scan = (procs, time.monotonic())
         return procs
 
-    def _strangers(self, kind: str) -> list[dict]:
-        """系统里同一类、但不是这个管家起的进程。"""
-        return [p for p in self.scan(fresh=True) if p["kind"] == kind and p["manager"] != self.owner]
+    def _strangers(self, *kinds: str) -> list[dict]:
+        """系统里指定种类、但不是这个管家起的进程。"""
+        return [p for p in self.scan(fresh=True) if p["kind"] in kinds and p["manager"] != self.owner]
 
     def _adopt(self, orphans: list[dict]) -> None:
         """让上一个管家留下的进程收尾。同时只跑一个收尾线程；不阻塞调用方。"""
@@ -826,18 +860,20 @@ class Manager:
 
         threading.Thread(target=run, daemon=True, name="adopt").start()
 
-    def _refuse_foreign(self, kind: str) -> None:
+    def _refuse_foreign(self, *kinds: str) -> None:
         """系统里已经有同一类的进程在跑：同一时间只能有一个，拒绝再起。
         上一个管家留下的顺手让它收尾，下一次点开始就能过。"""
-        what = KIND_LABEL[kind]
-        for info in self._strangers(kind):
-            if info["manager"] is not None and _alive(*info["manager"]):
-                raise ApiError(409, f"另一个网页服务（进程 {info['manager'][0]}）正在{what}，这里不会再起一个")
-            if info["manager"] is not None:
-                self._adopt([info])
-                raise ApiError(409, f"正在让上一个网页服务留下的{what}进程收尾，等几秒再点开始")
-            raise ApiError(409, f"终端里已经有一个{what}进程在跑（进程 {info['pid']}），"
-                                f"这里不会启动第二个")
+        for info in self._strangers(*kinds):
+            raise self._foreign_conflict(info)
+
+    def _foreign_conflict(self, info: dict) -> ApiError:
+        what = KIND_LABEL[info["kind"]]
+        if info["manager"] is not None and _alive(*info["manager"]):
+            return ApiError(409, f"另一个网页服务（进程 {info['manager'][0]}）正在{what}，这里不会再起一个")
+        if info["manager"] is not None:
+            self._adopt([info])
+            return ApiError(409, f"正在让上一个网页服务留下的{what}进程收尾，等几秒再点开始")
+        return ApiError(409, f"终端里已经有一个{what}进程在跑（进程 {info['pid']}），这里不会启动第二个")
 
     def cleanup_at_start(self) -> None:
         """启动时的清理：上一个管家被强杀时留下的进程，好好停掉。
@@ -858,30 +894,57 @@ class Manager:
         if problem is not None:
             raise ApiError(409, f"现在不能录到 {args['out_dir']}：{problem}。"
                                 f"换一个输出目录，或者把盘插好再试")
-        with self.lock:
-            if self.adopting:
-                raise ApiError(409, "正在收尾上一个网页服务留下的录制，等它结束再开始")
-            if self.record is not None and self.record.alive:
-                raise ApiError(409, "已经在录制了")
-            self._refuse_foreign("record")
-            child = self._spawn("record", record_argv(args, self.tap_port, self.test_source))
-            self.record = child
-            self.record_args = args
+        with self._controls:
+            with self.lock:
+                if self._closing:
+                    raise ApiError(409, "网页服务正在退出")
+                if self.adopting:
+                    raise ApiError(409, "正在收尾上一个网页服务留下的录制，等它结束再开始")
+                if self.record is not None:
+                    raise ApiError(409, "已经在录制了")
+                self._refuse_foreign("record", "capture")
+                profile = self.relay_profile
+                if profile and any(args[key] != profile[key] for key in ("video", "audio")):
+                    video = "H.265" if profile["video"] == "hevc" else "H.264"
+                    audio = "包含音频" if profile["audio"] else "仅视频"
+                    raise ApiError(409, f"当前推流使用 {video}（{audio}），请将录制设置调成一致后再开始")
+                capture = self.capture
+                self._starting_record = capture is not None
+            try:
+                if capture is not None:
+                    # 等采集进程退出并释放 HDMI。等待时保留回环转发和网页状态查询。
+                    capture.stop_hard(RELAY_KILL)
+                with self.lock:
+                    if self._closing:
+                        raise ApiError(409, "网页服务正在退出")
+                    if capture is not None and capture.alive:
+                        raise ApiError(409, "采集进程还在释放 HDMI 输入，请稍后再试")
+                    if self.capture is capture:
+                        self.capture = None
+                    child = self._spawn("record", record_argv(args, self.tap_port, self.test_source))
+                    self.record = child
+                    self.record_args = args
+                    self.relay_external = False
+            finally:
+                with self.lock:
+                    self._starting_record = False
+                    self._restore_capture()
         self.log("web", f"开始录制：{describe_args(args)}")
         return child
 
     def stop_record(self, force: bool = False) -> None:
-        with self.lock:
-            child = self.record
-        if child is None or not child.alive:
-            return
-        if force:
-            if not child.can_force:
-                raise ApiError(409, f"先点「停止」；收尾超过 {STOP_GRACE:g} 秒还没结束才能强制")
-            if child.force():
-                self.log("web", "强制停止录制（最后不到 1 秒的内容可能没存上）")
-        elif child.request_stop():
-            self.log("web", "请求停止录制")
+        with self._controls:
+            with self.lock:
+                child = self.record
+            if child is None or not child.alive:
+                return
+            if force:
+                if not child.can_force:
+                    raise ApiError(409, f"先点「停止」；收尾超过 {STOP_GRACE:g} 秒还没结束才能强制")
+                if child.force():
+                    self.log("web", "强制停止录制（最后不到 1 秒的内容可能没存上）")
+            elif child.request_stop():
+                self.log("web", "请求停止录制")
 
     def _active_paths(self) -> set[str]:
         """正在写的录像文件，删除时要保护。"""
@@ -893,6 +956,52 @@ class Manager:
         return active_paths(output) if output else set()
 
     # ------------------------------------------------------------ 推流
+
+    def _start_capture(self, profile: dict) -> None:
+        argv = ["record", "--tap-only", *_capture_argv(profile, self.tap_port, self.test_source)]
+        self.capture = self._spawn("capture", argv)
+
+    def _restore_capture(self) -> None:
+        """录制退出或启动失败后，给仍在运行的转发进程接回 HDMI。调用方持有 self.lock。"""
+        if (self._closing or self._starting_record or self.record is not None or self.capture is not None
+                or self.relay_external or self.relay_profile is None or self.relay is None or not self.relay.alive):
+            return
+        try:
+            self._start_capture(self.relay_profile)
+        except ApiError as e:
+            self.log("web", f"恢复推流失败：{e.message}")
+            self._stop_stream_children()
+
+    def _stop_stream_children(self) -> bool:
+        """取消推流，异步回收它的子进程。调用方持有 self.lock。"""
+        if self.relay_profile is None:
+            return False
+        self.relay_profile = None
+        self.relay_external = False
+        self._stop_in_background(self.relay)
+        self._stop_in_background(self.capture)
+        return True
+
+    def _external_record_profile(self) -> dict | None:
+        """终端录制也能转发。只有它确实向这个回环口提供数据时，才接用它的采集。"""
+        records = self._strangers("record")
+        if not records:
+            return None
+        info = records[0]
+        if len(records) > 1 or (info["manager"] is not None and not _alive(*info["manager"])):
+            raise self._foreign_conflict(info)
+        argv = _command_args(read_cmdline(info["pid"]))
+        if not argv or argv[0] != "record":
+            raise self._foreign_conflict(info)
+        from .cli import build_parser  # cli 本身也导入 web，运行到这里时两个模块都已加载
+
+        try:
+            args = build_parser().parse_args(argv)
+        except SystemExit:
+            raise self._foreign_conflict(info) from None
+        if args.no_tap or args.tap_port != self.tap_port:
+            raise ApiError(409, f"另一录制进程正在使用 HDMI，推流需要它在回环端口 {self.tap_port} 提供视频")
+        return {"video": args.video, "audio": not args.no_audio, "bitrate": args.bitrate}
 
     def start_stream(self, body: dict, host: str = "") -> dict:
         to = body.get("to")
@@ -912,23 +1021,61 @@ class Manager:
         argv = ["stream", "--to", to, "--tap-port", str(self.tap_port)]
         if bind:
             argv += ["--bind", bind]
-        with self.lock:
-            if self.relay is not None and self.relay.alive:
+        with self._controls, self.lock:
+            if self._closing:
+                raise ApiError(409, "网页服务正在退出")
+            if self.relay_profile is not None:
                 raise ApiError(409, "已经在推流了")
-            self._refuse_foreign("stream")
+            if self.relay is not None or self.capture is not None:
+                raise ApiError(409, "正在停止上一次推流，请稍后再试")
+            self._refuse_foreign("stream", "capture")
+            profile = self.record_args
+            external = False
+            if self.record is None:
+                profile = self._external_record_profile()
+                external = profile is not None
+            if profile is None:
+                profile = _encoding_options(body)
+            if target.kind == "rtmp" and profile["video"] != "h264":
+                raise ApiError(409, "RTMP 推流需要 H.264，请将视频编码设为 H.264")
             child = self._spawn("stream", argv)
             self.relay = child
             self.relay_target = target
             self.relay_to = to
+            self.relay_profile = {key: profile[key] for key in ("video", "audio", "bitrate")}
+            self.relay_external = external
+            if self.record is None and not external:
+                try:
+                    self._start_capture(profile)
+                except ApiError:
+                    self._stop_stream_children()
+                    raise
         self.log("web", f"开始推流 → {to}")
         return {"pid": child.pid, "hint": client_hint(target, self._board_ip(host))}
 
     def stop_stream(self) -> None:
-        with self.lock:
-            child = self.relay
-        if child is not None and child.alive:
-            child.request_stop()
+        with self._controls, self.lock:
+            stopped = self._stop_stream_children()
+        if stopped:
             self.log("web", "停止推流")
+
+    def _stream_phase(self) -> str:
+        if self.relay_profile is None:
+            return "stopping"
+        if self._starting_record:
+            return "switching"
+        source = self.record or self.capture
+        if source is None:
+            return "streaming" if self.relay_external else "starting"
+        status = source.status or {}
+        phase = status.get("state")
+        if source.stop_sent or phase in ("finalizing", "done"):
+            return "switching"
+        if phase == "waiting":
+            return "waiting"
+        if phase == "recording" and ((status.get("segment") or {}).get("frames_out") or 0) > 0:
+            return "streaming"
+        return "starting"
 
     @staticmethod
     def _board_ip(host: str) -> str:
@@ -1020,6 +1167,7 @@ class Manager:
                 temp = st.get("temp_c")
             recording = child is not None and child.alive
             relay, target, relay_to = self.relay, self.relay_target, self.relay_to
+            stream_phase = self._stream_phase() if relay is not None else None
             last = self.last
             logs = self.logs_since(since)
         # 慢一点的事情都在锁外面做。
@@ -1038,7 +1186,7 @@ class Manager:
         }
         if relay is not None and relay.alive and target is not None:
             out["stream"] = {"running": True, "pid": relay.pid, "since": relay.started_at,
-                             "to": relay_to, "kind": target.kind,
+                             "to": relay_to, "kind": target.kind, "phase": stream_phase,
                              "hint": client_hint(target, self._board_ip(host))}
         return out
 
@@ -1141,15 +1289,17 @@ class Manager:
     # ------------------------------------------------------------ 退出
 
     def shutdown(self, force: threading.Event) -> None:
-        """退出阶梯：给推流和录制各发一次 SIGINT，等它们收尾；等不到、或者又收到了一次
+        """退出阶梯：给子进程各发一次 SIGINT，等它们收尾；等不到、或者又收到了一次
         退出信号，才升级到强制。全部结束之后才返回——网页服务必须最后走。"""
         started = time.monotonic()
         with self.lock:
-            children = [c for c in (self.relay, self.record) if c is not None and c.alive]
+            self._closing = True
+            self.relay_profile = None
+            children = [c for c in (self.relay, self.capture, self.record) if c is not None and c.alive]
         for child in children:
             child.request_stop()
         for child in children:
-            end = time.monotonic() + (RELAY_KILL if child.kind == "stream" else STOP_GRACE)
+            end = time.monotonic() + (STOP_GRACE if child.kind == "record" else RELAY_KILL)
             while not child.wait(0.2):
                 now = time.monotonic()
                 if now >= end or (force.is_set() and now - started >= MIN_FORCE_DELAY):
@@ -1163,7 +1313,11 @@ class Manager:
 
     def kill_all_now(self) -> None:
         """兜底：退出阶梯自己出了岔子时调用，别把子进程留给别人。"""
-        for child in (self.relay, self.record):
+        with self.lock:
+            self._closing = True
+            self.relay_profile = None
+            children = (self.relay, self.capture, self.record)
+        for child in children:
             if child is not None and child.alive:
                 child._kill()
 

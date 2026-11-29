@@ -1,4 +1,4 @@
-"""把录制程序放在本机回环口上的 MPEG-TS 节目流转发出去。
+"""把采集程序放在本机回环口上的 MPEG-TS 节目流转发出去。
 
 录制和推流是两个进程：推流随时可以接入或断开，网络或 RTMP 服务器出问题也
 不会影响正在进行的录制。
@@ -328,8 +328,7 @@ class Relay:
             src = msg.src.get_name() if msg.src else "?"
             log(f"转发错误（{src}）：{err.message}")
             if src == "src":
-                log("  拿不到录制端的回环流：确认 hdmi-capture record 正在运行，"
-                    "而且没有另一个 hdmi-capture stream 已经占着这个端口。")
+                log("  无法打开本机回环端口，检查是否已有另一个 hdmi-capture stream 占用端口。")
             elif src == "out":
                 log("  发不出去：目标地址或端口可能被占用 / 不可达。")
             self._teardown()

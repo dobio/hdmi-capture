@@ -1,8 +1,9 @@
 /*
- * colorfix —— 进 MPP 硬件编码器之前的两步颜色修正。
+ * colorfix —— 进 MPP 硬件编码器之前的颜色修正和缓冲对齐。
  *
  *   rgacsc    BGR -> NV12，用 RGA。给 RGB 信号用。
  *   yuvrange  NV12 全范围 -> NV12 限幅范围，用 CPU。给输出全范围 YUV 的信号用。
+ *   nv24align NV24 -> 按 16 对齐的 NV24，保留像素和色彩标签。
  *
  * 为什么需要它们：这个编码器写出的码流没有 VUI，只会照抄输入 caps 里的颜色标记；
  * 播放器则默认按 BT.709 限幅范围解读。所以进编码器的数据必须真的是
@@ -24,6 +25,7 @@
 #include <linux/dma-heap.h>
 
 #include "gstcolorfix.h"
+#include "gstnv24align.h"
 #include "gstyuvrange.h"
 #include "gstcolorfix_rgacsc.h"
 
@@ -271,9 +273,10 @@ plugin_init (GstPlugin * plugin)
   GST_DEBUG_CATEGORY_INIT (colorfix_debug, "colorfix", 0,
       "colour fixes before MPP encoding");
   return gst_element_register (plugin, "rgacsc", GST_RANK_NONE, GST_TYPE_RGACSC)
-      && gst_element_register (plugin, "yuvrange", GST_RANK_NONE, GST_TYPE_YUVRANGE);
+      && gst_element_register (plugin, "yuvrange", GST_RANK_NONE, GST_TYPE_YUVRANGE)
+      && gst_element_register (plugin, "nv24align", GST_RANK_NONE, GST_TYPE_NV24_ALIGN);
 }
 
 GST_PLUGIN_DEFINE (GST_VERSION_MAJOR, GST_VERSION_MINOR, colorfix,
-    "Colour conversion and range fixes before Rockchip MPP encoding",
+    "Colour fixes and buffer alignment before Rockchip MPP encoding",
     plugin_init, "0.2", "LGPL", "hdmi-capture", "hdmi-capture")

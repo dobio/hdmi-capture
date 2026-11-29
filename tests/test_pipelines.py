@@ -10,7 +10,8 @@ import unittest
 import gi
 
 gi.require_version("Gst", "1.0")
-from gi.repository import Gst  # noqa: E402
+gi.require_version("GstVideo", "1.0")
+from gi.repository import Gst, GstVideo  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -194,6 +195,50 @@ class RecordPipeline(unittest.TestCase):
         self.assertFalse(built.csc)
         self.assertIsNone(built.pipeline.get_by_name("colorfix"))
         self.assertIn("format=(string)NV16", built.pipeline.get_by_name("vcaps").get_property("caps").to_string())
+
+    def test_unaligned_nv24_uses_an_aligned_encoder_input(self):
+        info = signal(1920, 1080, 148_500_000, 2200, 1125,
+                      fourcc="NV24", bytesperline=1920, color_space=1, color_range=1)
+        built = self.build(info=info, csc="hw")
+        self.assertIn("format=(string)NV24", built.pipeline.get_by_name("vcaps").get_property("caps").to_string())
+        factory = "nv24align" if "nv24align" in self.plugins else "videoconvert"
+        self.assertEqual(self.name(built, "align"), factory)
+        fallback = build_record_pipeline(RecordConfig(out_dir=None), info, "", frozenset())
+        self.pipelines.append(fallback.pipeline)
+        self.assertEqual(self.name(fallback, "align"), "videoconvert")
+
+    def test_aligned_nv24_goes_directly_to_the_encoder(self):
+        info = signal(3840, 2160, 594_000_000, 4400, 2250,
+                      fourcc="NV24", bytesperline=3840, color_space=1, color_range=1)
+        self.assertIsNone(self.build(info=info).pipeline.get_by_name("align"))
+
+    def test_nv24align_preserves_visible_pixels_and_sets_both_strides(self):
+        if ("nv24align" not in self.plugins or os.environ.get("HDMI_CAPTURE_SKIP_HW")
+                or not os.access("/dev/dma_heap/system", os.R_OK | os.W_OK)):
+            self.skipTest("需要 nv24align 和 dma-heap")
+        width, height = 132, 66
+        luma = [bytes([16 + row]) * width for row in range(height)]
+        chroma = [bytes([48 + row, 150 + row]) * width for row in range(height)]
+        pipeline = Gst.parse_launch(
+            f"appsrc name=src caps=video/x-raw,format=NV24,width={width},height={height},framerate=60/1,colorimetry=bt709 "
+            "! nv24align ! appsink name=sink sync=false"
+        )
+        self.pipelines.append(pipeline)
+        pipeline.set_state(Gst.State.PLAYING)
+        src = pipeline.get_by_name("src")
+        self.assertEqual(src.emit("push-buffer", Gst.Buffer.new_wrapped(b"".join(luma + chroma))), Gst.FlowReturn.OK)
+        sample = pipeline.get_by_name("sink").emit("try-pull-sample", 3 * Gst.SECOND)
+        self.assertIsNotNone(sample)
+        caps = sample.get_caps().get_structure(0)
+        self.assertEqual(tuple(caps.get_value(key) for key in ("format", "width", "height", "colorimetry")),
+                         ("NV24", width, height, "bt709"))
+        buffer = sample.get_buffer()
+        self.assertTrue(buffer.peek_memory(0).is_type("dmabuf"))
+        meta = GstVideo.buffer_get_video_meta(buffer)
+        self.assertEqual((meta.offset[1], meta.stride[0], meta.stride[1]), (144 * 80, 144, 288))
+        for row in range(height):
+            self.assertEqual(buffer.extract_dup(row * meta.stride[0], width), luma[row])
+            self.assertEqual(buffer.extract_dup(meta.offset[1] + row * meta.stride[1], width * 2), chroma[row])
 
     def yuv(self, **extra):
         """Switch 2 实测的信号：3840x2160p60、NV12、BT.709。"""

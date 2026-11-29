@@ -1,4 +1,4 @@
-"""录制状态机：等信号 → 录制 → 断信号 / 换格式时收尾当前文件并重开。
+"""采集状态机：等信号 → 编码输出 → 断信号 / 换格式时收尾并重开。
 
 驱动在信号丢失时只是停止送帧，不发错误，v4l2src 会跟着静默卡住。所以这里
 不依赖总线上出错，而是主动盯着三件事：编码器有没有新帧出来、信号还在不在、
@@ -182,6 +182,8 @@ class Recorder:
     def __init__(self, cfg: RecordConfig, plugins=frozenset(),
                  rx: HdmiRx | None = None, verbose: bool = False, status_output=None):
         self.cfg = cfg
+        self.activity = "采集" if cfg.out_dir is None else "录制"
+        self.video_only_message = "只采集视频" if cfg.out_dir is None else "只录视频"
         self.plugins = plugins      # 可用的插件元素名，见 pipelines.load_plugins()
         self.rx = rx
         self.verbose = verbose
@@ -241,8 +243,9 @@ class Recorder:
 
     def run(self) -> int:
         cfg = self.cfg
-        cfg.out_dir = os.path.abspath(os.path.expanduser(cfg.out_dir))
-        os.makedirs(cfg.out_dir, exist_ok=True)
+        if cfg.out_dir is not None:
+            cfg.out_dir = os.path.abspath(os.path.expanduser(cfg.out_dir))
+            os.makedirs(cfg.out_dir, exist_ok=True)
         if self.rx is None and not cfg.test_source:
             self.rx = HdmiRx(cfg.device)
 
@@ -250,15 +253,17 @@ class Recorder:
         GLib.timeout_add(TICK_MS, self._tick)
         for sig in (signal.SIGINT, signal.SIGTERM):
             GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, self._on_signal, sig)
-        threading.Thread(target=self._sync_loop, daemon=True).start()
-        self.log(f"输出目录：{cfg.out_dir}")
+        if cfg.out_dir is not None:
+            threading.Thread(target=self._sync_loop, daemon=True).start()
+            self.log(f"输出目录：{cfg.out_dir}")
         self._tick()          # 不等第一个定时器，马上探测一次信号
         try:
             self._loop.run()
         finally:
-            self._sync_stop.set()
             # 先落盘、再关驱动、最后报「结束」：看状态的人（网页服务）据此认为录像已经安全。
-            self._sync_final()
+            if cfg.out_dir is not None:
+                self._sync_stop.set()
+                self._sync_final()
             # 走到这里时，管线要么已经关掉，要么 _quit() 已经交给别的线程去关。
             if self.rx is not None:
                 self.rx.close()
@@ -307,7 +312,7 @@ class Recorder:
                 elapsed = None
             segment = {
                 "output": built.output,
-                "template": "%" in built.output,      # 分段录制时是带 %03d 的文件名模板
+                "template": built.output is not None and "%" in built.output,
                 "closed": not live,
                 "audio": built.audio,
                 "width": t.width, "height": t.height, "fps": float(t.fps),
@@ -318,15 +323,17 @@ class Recorder:
                 "file_bytes": None,
                 "audio_dropped": self.audio_dropped,
             }
+            if built.output is not None:
+                try:
+                    segment["file_bytes"] = round(file_mib(built.output) * 2**20)
+                except OSError:
+                    pass
+            out["segment"] = segment
+        if self.cfg.out_dir is not None:
             try:
-                segment["file_bytes"] = round(file_mib(built.output) * 2**20)
+                out["free_gb"] = round(shutil.disk_usage(self.cfg.out_dir).free / 2**30, 2)
             except OSError:
                 pass
-            out["segment"] = segment
-        try:
-            out["free_gb"] = round(shutil.disk_usage(self.cfg.out_dir).free / 2**30, 2)
-        except OSError:
-            pass
         return out
 
     def _publish_status(self, force: bool = False) -> None:
@@ -420,8 +427,7 @@ class Recorder:
             self.signal_back_at = now
             self.log("  信号已恢复，等上一段的管线关闭…")
         elif now - self.signal_back_at > TEARDOWN_SIGNAL_GRACE:
-            self.log("上一段的管线在信号恢复后还是关不掉，放弃。"
-                     "重新运行 hdmi-capture record 即可。")
+            self.log(f"上一段的管线在信号恢复后还是关不掉，请重新开始{self.activity}。")
             self._quit(4)
 
     def _wait_for_signal(self) -> None:
@@ -504,7 +510,7 @@ class Recorder:
         if self.cfg.duration is not None and now - self.s_started >= self.cfg.duration:
             self._finalize("达到设定时长", exit_code=0)
             return
-        if now - self.s_last_disk >= DISK_CHECK_SECONDS:
+        if self.cfg.out_dir is not None and now - self.s_last_disk >= DISK_CHECK_SECONDS:
             self.s_last_disk = now
             free = shutil.disk_usage(self.cfg.out_dir).free / 2**30
             if free < self.cfg.min_free_gb:
@@ -544,17 +550,19 @@ class Recorder:
     # ------------------------------------------------------------ 开录 / 收尾
 
     def _start_session(self, info, now: float) -> None:
-        free = shutil.disk_usage(self.cfg.out_dir).free / 2**30
-        if free < self.cfg.min_free_gb:
-            self.log(f"磁盘剩余 {free:.1f} GB，低于 {self.cfg.min_free_gb:g} GB，停止")
-            self._quit(2)
-            return
+        stem = ""
+        if self.cfg.out_dir is not None:
+            free = shutil.disk_usage(self.cfg.out_dir).free / 2**30
+            if free < self.cfg.min_free_gb:
+                self.log(f"磁盘剩余 {free:.1f} GB，低于 {self.cfg.min_free_gb:g} GB，停止")
+                self._quit(2)
+                return
+            stem = output_stem(info, self.cfg.name_prefix, time.strftime("%Y%m%d-%H%M%S"))
         audio = self.cfg.audio and info.audio_present and not self.audio_broken
         if audio and not self.cfg.test_source and not audio_device_opens(self.cfg.audio_device):
-            self.log(f"音频设备 {self.cfg.audio_device} 打不开，这一段只录视频")
+            self.log(f"音频设备 {self.cfg.audio_device} 打不开，这一段{self.video_only_message}")
             self.audio_broken = True
             audio = False
-        stem = output_stem(info, self.cfg.name_prefix, time.strftime("%Y%m%d-%H%M%S"))
         try:
             built = build_record_pipeline(self.cfg, info, stem, self.plugins, audio=audio)
         except Exception as e:  # 管线描述、属性名写错等
@@ -601,10 +609,13 @@ class Recorder:
         what += f"，AAC {self.cfg.audio_bitrate // 1000}k" if built.audio else "，无音频"
         if needs_range_fix(info) and not built.range_converted:
             self.log("警告：信号是全范围的 YUV，但没能做范围转换（colorfix 插件没编译，"
-                     "或用了 --csc hw）。录出来的文件对比度会偏高。"
+                     "或用了 --csc hw）。画面对比度会偏高。"
                      "先运行 make -C gst-plugins/colorfix。")
         self.state = RECORDING
-        self.log(f"开始录制 → {built.output}")
+        if built.output is None:
+            self.log("开始采集 → 本机回环流")
+        else:
+            self.log(f"开始录制 → {built.output}")
         self.log(f"  {what}")
         self.pipeline.set_state(Gst.State.PLAYING)
 
@@ -682,7 +693,7 @@ class Recorder:
             if self.state in (RECORDING, FINALIZING):
                 if src == "asrc" and self.s_built is not None and self.s_built.audio:
                     if time.monotonic() - self.s_started < 3:
-                        self.log("音频设备打不开，接下来只录视频")
+                        self.log(f"音频设备打不开，接下来{self.video_only_message}")
                         self.audio_broken = True
                     else:
                         self.log("音频中途出错，重开一段（仍然带音频）")
@@ -728,7 +739,7 @@ class Recorder:
         self.state = FINALIZING
         self._stop_exit = exit_code
         self.s_ended = time.monotonic()
-        self.log(f"停止录制：{reason}")
+        self.log(f"停止{self.activity}：{reason}")
         pipeline = self.pipeline
         points = self.s_built.eos_points
         threading.Thread(target=self._send_eos, args=(pipeline, points),
@@ -772,7 +783,8 @@ class Recorder:
 
     def _session_closed(self, elapsed: float) -> bool:
         """管线关掉了（或者早就没了）。由主循环调用，做收尾之后的决定。"""
-        self._sync_final_due = self.n_out > 0     # 最后一个分片是在上一次落盘之后写进去的
+        # 录像的最后一个分片是在上一次落盘之后写进去的。
+        self._sync_final_due = self.cfg.out_dir is not None and self.n_out > 0
         if self.state == DONE:          # 用户已经要求退出，_quit() 定好了退出码
             return False
         # 时长按实际编码的帧数算：开流、等待、卡帧检测的时间不在文件里。
@@ -780,9 +792,10 @@ class Recorder:
         fps = self.s_info.timing.fps
         if self.n_out:
             lasted = min(lasted, self.n_out / fps)
-        self.log(f"已保存 → {self.s_built.output}")
-        self.log(f"  时长 {self._clock(lasted)}，编码 {self.n_out} 帧，"
-                 f"{file_mib(self.s_built.output):.0f} MB")
+        output = self.s_built.output
+        if output is not None:
+            self.log(f"已保存 → {output}")
+            self.log(f"  时长 {self._clock(lasted)}，编码 {self.n_out} 帧，{file_mib(output):.0f} MB")
         if elapsed >= TEARDOWN_QUIET_SECONDS:
             self.log(f"  （关闭管线用了 {elapsed:.1f} 秒）")
         self._close_warning()
@@ -812,7 +825,7 @@ class Recorder:
             self.timeline_faults += 1
             if self.timeline_faults >= AUDIO_TIMELINE_FAULTS:
                 self.log(f"音频的时间轴连续 {self.timeline_faults} 段录着录着就错乱，"
-                         "这个信号源上没法带音频录。接下来只录视频。")
+                     f"这个信号源暂时无法采集音频。接下来{self.video_only_message}。")
                 self.audio_broken = True
         else:
             self.timeline_faults = 0
@@ -908,7 +921,8 @@ class Recorder:
         now = time.monotonic()
         elapsed = now - self.s_started
         # 用已编码的字节数而不是文件大小：mp4 每秒才落盘一个分片，文件大小会滞后。
-        text = (f"  已录 {self._clock(elapsed)}  采集 {self.n_in} 帧 / 编码 {self.n_out} 帧"
+        verb = "已采集" if self.cfg.out_dir is None else "已录"
+        text = (f"  {verb} {self._clock(elapsed)}  采集 {self.n_in} 帧 / 编码 {self.n_out} 帧"
                 f"（{self.n_out / elapsed:.1f} fps）  {self.bytes_out / 2**20:.0f} MB")
         temp = soc_temperature()
         if temp is not None:

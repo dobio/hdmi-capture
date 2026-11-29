@@ -4,11 +4,12 @@
 CXX ?= g++
 CXXFLAGS ?= -O2 -Wall
 PKGS = gstreamer-1.0 gstreamer-base-1.0 gstreamer-video-1.0 gstreamer-allocators-1.0 librga
+SOURCES = gstcolorfix.cpp gstcolorfix_rgacsc.cpp gstyuvrange.cpp gstnv24align.cpp
 
 all: libgstcolorfix.so
 
-libgstcolorfix.so: gstcolorfix.cpp gstcolorfix_rgacsc.cpp gstyuvrange.cpp gstcolorfix.h gstyuvrange.h gstcolorfix_rgacsc.h
-	$(CXX) $(CXXFLAGS) -shared -fPIC -o $@ gstcolorfix.cpp gstcolorfix_rgacsc.cpp gstyuvrange.cpp $(shell pkg-config --cflags --libs $(PKGS))
+libgstcolorfix.so: $(SOURCES) gstcolorfix.h gstyuvrange.h gstcolorfix_rgacsc.h gstnv24align.h
+	$(CXX) $(CXXFLAGS) -shared -fPIC -o $@ $(SOURCES) $(shell pkg-config --cflags --libs $(PKGS))
 
 clean:
 	rm -f libgstcolorfix.so
