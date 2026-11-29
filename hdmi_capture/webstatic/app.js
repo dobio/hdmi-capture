@@ -107,13 +107,31 @@
     toastTimer = setTimeout(() => { box.hidden = true; }, kind === "err" ? 6000 : 2500);
   }
 
-  function copy(text) {
-    const done = () => toast("已复制：" + text);
+  async function copyAddress(address) {
+    const text = address.textContent;
+    if (!text) return;
+    const copied = () => toast("已复制：" + text);
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(done, () => toast(text));
-    } else {
-      toast(text);
+      try {
+        await navigator.clipboard.writeText(text);
+        return copied();
+      } catch (e) { /* 写入被拒绝，试用选区复制 */ }
     }
+
+    // 局域网 HTTP 没有 Clipboard API，选中页面上的地址后复制。
+    if (address.textContent !== text) return;
+    const selection = document.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(address);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    try {
+      if (document.execCommand("copy")) {
+        selection.removeAllRanges();
+        return copied();
+      }
+    } catch (e) { /* 保留选区，方便手动复制 */ }
+    toast("自动复制失败，请手动复制选中的地址", "err");
   }
 
   function setBadge(node, kind, text) {
@@ -392,13 +410,10 @@
     $("btnStreamOn").disabled = state.offline;
     $("btnStreamOff").disabled = state.offline || phase === "stopping";
     $("streamTo").disabled = on;
-    const box = $("streamHint");
-    box.hidden = !on;
-    if (!on) return;
-    box.replaceChildren(
-      el("div", { text: "电脑上用这个地址拉流（点一下就复制）：" }),
-      el("code", { text: s.stream.hint, onclick: () => copy(s.stream.hint) }),
-      el("div", { class: "form-note", text: "OBS：来源 → 媒体源，取消勾选「本地文件」，填上面的地址，把「网络缓冲」调小可以降低延迟。VLC：媒体 → 打开网络串流。" }));
+    const hint = on ? s.stream.hint || "" : "";
+    const address = $("streamAddress");
+    $("streamHint").hidden = !hint;
+    if (address.textContent !== hint) address.textContent = hint;
   }
 
   // 往下拉框里放录像目录。选项的值或文字都没变就什么都不做，返回 false。
@@ -556,6 +571,7 @@
     $("btnForce").addEventListener("click", () => stopRecording(true));
     $("btnStreamOn").addEventListener("click", startStream);
     $("btnStreamOff").addEventListener("click", stopStream);
+    $("btnStreamCopy").addEventListener("click", () => copyAddress($("streamAddress")));
     $("btnRefresh").addEventListener("click", refreshFiles);
     $("fileDir").addEventListener("change", refreshFiles);
     $("chipSrt").addEventListener("click", () => { $("streamTo").value = "srt://:7001"; });

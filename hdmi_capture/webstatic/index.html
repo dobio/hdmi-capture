@@ -102,7 +102,11 @@
         <button class="btn primary" id="btnStreamOn" type="button">开启推流</button>
         <button class="btn danger" id="btnStreamOff" type="button" hidden>停止推流</button>
       </div>
-      <div class="hintbox" id="streamHint" hidden></div>
+      <div class="hintbox" id="streamHint" hidden>
+        <div>电脑上用这个地址拉流（点一下就复制）：</div>
+        <button class="stream-address" id="btnStreamCopy" type="button" title="复制拉流地址"><code id="streamAddress"></code></button>
+        <div class="form-note">OBS：来源 → 媒体源，取消勾选「本地文件」，填上面的地址，把「网络缓冲」调小可以降低延迟。VLC：媒体 → 打开网络串流。</div>
+      </div>
     </section>
 
     <section class="card area-files">
